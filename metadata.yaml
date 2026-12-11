@@ -1,7 +1,7 @@
 name: astrbot_plugin_Furimg_Cloud
 display_name: 兽兽图鉴
 desc: 煌秋兽兽图鉴对接插件，用来获取一张精选的 furry 图片，可以是毛毛照片、自设稿件或官方设定，所有图片均来自群友投稿
-version: v2.0.1
+version: v2.0.2
 author: huilongxiji
 repo: https://github.com/huilongxiji/astrbot_plugin_Furimg_Cloud
 short_desc: 随机或按名称查看 furry 图片，支持投稿到煌秋兽兽图鉴。

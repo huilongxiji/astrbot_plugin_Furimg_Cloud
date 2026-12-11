@@ -21,7 +21,7 @@ from .fox import I_U_D_P, huangqiu
     "astrbot_plugin_Furimg_Cloud",
     "huilongxiji",
     "煌秋兽兽图鉴对接插件",
-    "2.0.1"
+    "2.0.2"
 )
 class FoxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -154,7 +154,7 @@ class FoxPlugin(Star):
     async def fox_chack_image(self, event: AstrMessageEvent):
         """让煌秋把登录验证码发到插件账号绑定的 QQ 邮箱"""
         if not await self._is_audit_group(event):
-            yield event.plain_result("当前群聊无权限使用此指令")
+            yield event.plain_result("当前会话不在审核群配置中，无法使用此指令（可在 group_shenhe 填写群号或 /sid 查到的 UMO）")
             return
         ok, msg = await huangqiu.send_email_code()
         yield event.plain_result(msg if ok else f"验证码发送失败：{msg}")
@@ -164,7 +164,7 @@ class FoxPlugin(Star):
     async def fox_login(self, event: AstrMessageEvent):
         """煌秋账户登录：先尝试登录令牌，失败则走邮件验证码"""
         if not await self._is_audit_group(event):
-            yield event.plain_result("当前群聊无权限使用此指令")
+            yield event.plain_result("当前会话不在审核群配置中，无法使用此指令（可在 group_shenhe 填写群号或 /sid 查到的 UMO）")
             return
         if not huangqiu.configured:
             yield event.plain_result(
@@ -228,7 +228,7 @@ class FoxPlugin(Star):
     async def fox_updata_token(self, event: AstrMessageEvent):
         """重新生成煌秋登录令牌"""
         if not await self._is_audit_group(event):
-            yield event.plain_result("当前群聊无权限使用此指令")
+            yield event.plain_result("当前会话不在审核群配置中，无法使用此指令（可在 group_shenhe 填写群号或 /sid 查到的 UMO）")
             return
         ok, msg = await huangqiu.login_auto()
         if not ok:
@@ -545,7 +545,7 @@ class FoxPlugin(Star):
     async def fox_shenhe(self, event: AstrMessageEvent):
         """本地投稿审核：同意后提交到煌秋"""
         if not await self._is_audit_group(event):
-            yield event.plain_result("当前群聊无权限使用此指令")
+            yield event.plain_result("当前会话不在审核群配置中，无法使用此指令（可在 group_shenhe 填写群号或 /sid 查到的 UMO）")
             return
         try:
             data_dir: Path | None = plugin_config.DATA_DIR
@@ -770,15 +770,24 @@ class FoxPlugin(Star):
             logger.error("审核流程出错: " + str(e))
 
     async def _is_audit_group(self, event: AstrMessageEvent) -> bool:
-        """事件是否来自配置中的审核群（group_shenhe）。
+        """事件是否来自配置中的审核会话（group_shenhe）。
 
-        私聊一律不视为审核群；group_shenhe 为空时也一律拒绝（强制要求显式
-        配置可信任的群，避免新装环境下敏感命令被默认放开）。
+        group_shenhe 的每一项可以是群号，也可以是会话的 UMO（用 /sid 查看），
+        填 UMO 时私聊会话也能使用管理指令。列表为空时一律拒绝，避免新装环境下
+        敏感命令被默认放开。
         """
+        allowed = {
+            str(g).strip()
+            for g in (self.config.get("group_shenhe", []) or [])
+            if str(g).strip()
+        }
+        if not allowed:
+            return False
+        if event.unified_msg_origin in allowed:
+            return True
         if event.is_private_chat():
             return False
-        audit_groups = [str(g) for g in (self.config.get("group_shenhe", []) or [])]
-        return str(event.get_group_id() or "") in audit_groups
+        return str(event.get_group_id() or "") in allowed
 
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""

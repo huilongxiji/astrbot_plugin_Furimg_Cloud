@@ -28,8 +28,8 @@
         "default": 30.0
     },
     "group_shenhe": {
-        "description": "审核群号",
-        "hint": "登录、令牌和本地审核等管理指令只能在这里填写的群里使用",
+        "description": "审核群号 / UMO",
+        "hint": "登录、令牌和本地审核等管理指令只能在这里填写的会话里使用。每项可填群号，或用 /sid 查到的 UMO（私聊、WebChat 填 UMO）",
         "type": "list",
         "default": []
     }
