@@ -30,68 +30,42 @@ class FoxPlugin(Star):
 
         logger.info("正在初始化兽兽图鉴插件...")
 
-        # 设置数据目录为AstrBot官方推荐的数据存储路径
-        # 通过StarTools获取官方数据存储路径
+        # 持久化数据只能放在官方数据目录 data/plugin_data/<plugin_name>，
+        # 获取或创建失败时直接停止初始化，不回退到其他目录。
         try:
             data_dir = StarTools.get_data_dir(plugin_config.PLUGIN_NAME)
-            logger.info(f"兽兽图鉴插件数据目录: {data_dir}")
-
-            # 修改常量模块中的DATA_DIR
-            plugin_config.DATA_DIR = data_dir
-
-            # 确保目录存在
-            data_dir.mkdir(parents=True, exist_ok=True)
-
-            # 确保资源目录存在并初始化资源文件
             self._ensure_resource_files(data_dir)
         except Exception as e:
-            logger.error(f"设置数据目录失败: {e}")
-            # 创建临时目录作为备用
-            fallback_dir = Path(__file__).parent / "temp_data"
-            fallback_dir.mkdir(exist_ok=True)
-            plugin_config.DATA_DIR = fallback_dir
-            logger.warning(f"使用临时目录作为备用: {fallback_dir}")
+            logger.error(
+                f"兽兽图鉴插件数据目录初始化失败，插件停止加载: {e}\n"
+                f"请检查官方数据目录 data/plugin_data/{plugin_config.PLUGIN_NAME} "
+                "是否存在且可写"
+            )
+            raise RuntimeError(
+                "兽兽图鉴插件数据目录初始化失败，请检查官方数据目录 "
+                f"data/plugin_data/{plugin_config.PLUGIN_NAME}"
+            ) from e
 
-            # 同样为临时目录准备资源文件
-            self._ensure_resource_files(fallback_dir)
+        plugin_config.DATA_DIR = data_dir
+        logger.info(f"兽兽图鉴插件数据目录: {data_dir}")
 
-    def _ensure_resource_files(self, data_dir: Path) -> None:
-        """
-        确保数据目录存在必要的资源文件夹和子目录。
+    @staticmethod
+    def _ensure_resource_files(data_dir: Path) -> None:
+        """在官方数据目录下创建插件需要的子目录。
 
         Args:
-            data_dir: 数据目录路径
+            data_dir: StarTools.get_data_dir 返回的插件数据目录。
+
+        Raises:
+            OSError: 目录创建失败。
         """
-        try:
-            # 创建必要的子目录
-            resources_dir = data_dir / "resources"
-            resources_dir.mkdir(exist_ok=True)
-
-            # 创建账户信息储存目录
-            config_dir = resources_dir / "fi_config"
-            config_dir.mkdir(exist_ok=True)
-
-            # 创建用于存放投稿数据的目录
-            upload_dir = resources_dir / "upload"
-            upload_dir.mkdir(exist_ok=True)
-
-            # 创建用于存放投稿图片的目录 (upload)
-            images_dir = upload_dir / "images"
-            images_dir.mkdir(exist_ok=True)
-
-            # 创建投稿数据的目录
-            user_data_dir = upload_dir / "user_data"
-            user_data_dir.mkdir(exist_ok=True)
-
-            # 创建调试目录
-            debug_dir = data_dir / "debug"
-            debug_dir.mkdir(exist_ok=True)
-
-        except Exception as e:
-            logger.error(f"准备资源文件时出错: {e}")
-            import traceback
-
-            logger.error(f"错误详情: {traceback.format_exc()}")
+        resources_dir = data_dir / "resources"
+        for sub in (
+            resources_dir / "fi_config",
+            resources_dir / "upload" / "images",
+            resources_dir / "upload" / "user_data",
+        ):
+            sub.mkdir(parents=True, exist_ok=True)
 
     async def initialize(self):
         """载入配置与本地登录态；开启自动登录时用登录令牌换 Cookie。"""
