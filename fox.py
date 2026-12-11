@@ -1,11 +1,11 @@
 import asyncio
+import base64
 import json
-import os
 import shutil
-from mimetypes import guess_type
+import time
 from pathlib import Path
+from typing import Any
 
-import aiofiles
 import httpx
 
 import astrbot.api.message_components as Comp
@@ -14,143 +14,328 @@ from astrbot.core import AstrBotConfig
 
 from . import config as plugin_config
 from .config import (
-    REGISTER,
-    CHECK,
-    LOGIN,
-    PICTURES_URL,
-    SYJ_RANDOM,
-    SYJ_RANDOM_NAME,
-    TKAPPLY,
-    TKQUERY,
-    UPLOAD_URL,
+    COOKIE_KEEP_SECONDS,
+    COOKIE_NAME,
+    DEFAULT_BASE_URL,
+    FURIMG_QUERY,
+    FURIMG_RANDOM,
+    FURIMG_SUBMIT,
+    MAX_IMAGE_BYTES,
+    TYPE_BY_CODE,
+    USER_EMAIL_CODE,
+    USER_LOGIN,
+    USER_LOGIN_TOKEN,
 )
 
+Result = tuple[bool, str, dict[str, Any]]
 
-class Fox:
+
+class Huangqiu:
+    """煌秋 open_api 客户端：维护 fur_session 登录态，封装兽兽图鉴接口。
+
+    登录态（Cookie、过期时间、login_token）保存在
+    数据目录 resources/fi_config/session.json，重启后继续使用。
+    """
+
     def __init__(self):
-        self.random = SYJ_RANDOM
-        self.random_name = SYJ_RANDOM_NAME
-        self.pictures_url = PICTURES_URL
+        self.base_url = DEFAULT_BASE_URL
+        self.account: str | None = None
+        self.passwd: str | None = None
+        self.api_timeout = 30.0
+        self.cookie = ""
+        self.expires = 0.0
+        self.login_token = ""
+        self._login_lock = asyncio.Lock()
 
-    async def random_data(self, type: str = "", name=""):
-        """随机兽图数据获取实现
-        type: 0.设定 1.毛图 2.插画 留空则随机"""
+    # ---------- 配置与本地状态 ----------
+
+    def _state_file(self) -> Path | None:
+        data_dir = plugin_config.DATA_DIR
+        if data_dir is None:
+            return None
+        return data_dir / "resources" / "fi_config" / "session.json"
+
+    def load_state(self) -> None:
+        """从数据目录载入 Cookie 与 login_token。"""
+        path = self._state_file()
+        if path is None or not path.is_file():
+            return
         try:
-            async with httpx.AsyncClient(timeout=account_system.api_timeout) as client:
-                data = await client.get(
-                    url=self.random + type + f"&name={name}",
-                    cookies=account_system.cookies_q,
-                )
-        except TimeoutError:
-            logger.error("随机搜索模式访问超时")
-            return (False, "随机搜索模式访问超时", {})
-        except Exception as e:
-            logger.error(f"随机搜索模式访问异常: {e}")
-            return (False, "随机搜索模式访问异常，请查看控制台输出", {})
-        else:
-            if data.status_code == 200:
-                json = data.json()
-                if json["code"] == "20900":
-                    return (True, "查询目标获取成功", json)
-                elif json["code"] == "20901":
-                    return (False, "当前关键词暂无匹配图片", {})
-                else:
-                    return (False, str(json["msg"]), {})
-            else:
-                logger.error(f"请求异常， http 状态码: {data.status_code}")
-                return (False, f"API 请求发送失败， http 状态码异常{data.status_code}", {})
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning(f"煌秋登录态文件读取失败，将重新登录: {e}")
+            return
+        if not isinstance(data, dict):
+            return
+        self.cookie = str(data.get("cookie") or "")
+        self.expires = float(data.get("expires") or 0)
+        self.login_token = str(data.get("login_token") or "")
 
-    async def pictures_sid(self, sid: str) -> tuple:
-        """指定sid数据获取"""
+    def _save_state(self) -> None:
+        path = self._state_file()
+        if path is None:
+            logger.warning("数据目录未初始化，煌秋登录态无法保存")
+            return
         try:
-            async with httpx.AsyncClient(timeout=account_system.api_timeout) as client:
-                data = await client.get(
-                    url=self.pictures_url + sid,
-                    cookies=account_system.cookies_q
-                )
-        except TimeoutError:
-            logger.error("sid搜索模式访问超时")
-            return (False, "sid搜索模式访问超时", {})
-        except Exception as e:
-            logger.error(f"sid搜索模式访问异常: {e}")
-            return (False, "sid 搜索模式访问异常，请查看控制台输出", {})
-        else:
-            if data.status_code == 200:
-                json = data.json()
-                if json["code"] == "20600":
-                    return (True, "查询目标获取成功", json)
-                elif json["code"] == "20601":
-                    return (False, "该sid暂无图片", {})
-                else:
-                    return (False, str(json["msg"]), {})
-            else:
-                logger.error(f"请求异常， http 状态码: {data.status_code}")
-                return (False, f"API 请求发送失败， http 状态码异常{data.status_code}", {})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "cookie": self.cookie,
+                        "expires": self.expires,
+                        "login_token": self.login_token,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            path.chmod(0o600)
+        except OSError as e:
+            logger.error(f"煌秋登录态保存失败: {e}")
 
-    async def pictures_name(self, name: str) -> tuple:
-        """指定名称数据获取"""
+    async def read_config(self, config: AstrBotConfig) -> None:
+        self.account = (config.get("account") or "").strip() or None
+        self.passwd = config.get("password") or None
+        base_url = (config.get("base_url") or "").strip()
+        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+
+        timeout_config = config.get("api_timeout", 30.0)
         try:
-            async with httpx.AsyncClient(timeout=account_system.api_timeout) as client:
-                data = await client.get(
-                    url=self.random_name + name,
-                    cookies=account_system.cookies_q
-                )
-        except TimeoutError:
-            logger.error("名称搜索模式访问超时")
-            return (False, "名称搜索模式访问超时", {})
-        except Exception as e:
-            logger.error(f"名称搜索模式访问异常: {e}")
-            return (False, "名称搜索模式访问异常，请查看控制台输出", {})
+            timeout_value = float(timeout_config)
+        except (ValueError, TypeError):
+            timeout_value = 0
+        if timeout_value > 0:
+            self.api_timeout = timeout_value
         else:
-            if data.status_code == 200:
-                json = data.json()
-                if json["code"] == "20900":
-                    return await self.pictures_sid(json["picture"]["id"])
-                else:
-                    return (False, str(json["msg"]), {})
-            else:
-                logger.error(f"请求异常， http 状态码: {data.status_code}")
-                return (False, f"API 请求发送失败， http 状态码异常{data.status_code}", {})
+            logger.warning(
+                f"API超时时间配置无效（{timeout_config}），使用默认值: 30.0秒"
+            )
+            self.api_timeout = 30.0
 
-    async def goujian(self, _data: tuple, type: int) -> list:
-        """消息构建，单条数据处理"""
-        code, msg, json = _data
-        if not code:
-            return [
-                Comp.Plain(msg)
-            ]
-        type_data = {"0":"随机搜索", "1":"sid搜索", "2":"名称搜索"}
-        name = json["name"]
-        sid = json["id"]
-        suggest = json["suggest"]
-        url = json["url"]
-        _type = type_data[str(type)]
-        return [
-            Comp.Plain("======毛毛图鉴======\n"),
-            Comp.Plain(f"名称: {name}\n"),
-            Comp.Plain(f"SID: {sid}\n"),
-            Comp.Plain(f"搜索方式: 【{_type}】\n"),
-            Comp.Plain(f"留言: {suggest}\n"),
-            Comp.Image.fromURL(url),  # 从 URL 发送图片
-            Comp.Plain("======FurBot======"),
-            # Comp.Plain("更多功能请发送“兽云菜单”"),
+    @property
+    def configured(self) -> bool:
+        return bool(self.account and self.passwd)
+
+    @property
+    def logged_in(self) -> bool:
+        return bool(self.cookie) and self.expires > time.time()
+
+    # ---------- HTTP ----------
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        body: dict | None = None,
+        with_cookie: bool = True,
+    ) -> tuple[httpx.Response | None, dict[str, Any], str]:
+        """发一次请求，返回 (响应, JSON, 错误文案)。网络层失败时响应为 None。"""
+        cookies = {COOKIE_NAME: self.cookie} if with_cookie and self.cookie else None
+        try:
+            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
+                resp = await client.request(
+                    method,
+                    self.base_url + path,
+                    params=params,
+                    json=body,
+                    cookies=cookies,
+                )
+        except httpx.TimeoutException:
+            logger.error(f"煌秋接口超时: {path}")
+            return None, {}, "煌秋接口访问超时，请稍后再试"
+        except httpx.HTTPError as e:
+            logger.error(f"煌秋接口请求失败 {path}: {e}")
+            return None, {}, "煌秋接口请求失败，请查看控制台输出"
+        try:
+            data = resp.json()
+        except ValueError:
+            logger.error(f"煌秋接口返回非 JSON {path}: HTTP {resp.status_code}")
+            return resp, {}, f"煌秋接口返回异常（HTTP {resp.status_code}）"
+        if not isinstance(data, dict):
+            return resp, {}, f"煌秋接口返回异常（HTTP {resp.status_code}）"
+        msg = str(data.get("message") or data.get("detail") or "")
+        return resp, data, msg
+
+    def _apply_login(self, resp: httpx.Response, data: dict[str, Any]) -> bool:
+        value = resp.cookies.get(COOKIE_NAME)
+        if not value:
+            logger.error("煌秋登录成功，但响应里没有 fur_session")
+            return False
+        keep = COOKIE_KEEP_SECONDS
+        for header in resp.headers.get_list("set-cookie"):
+            if f"{COOKIE_NAME}=" not in header:
+                continue
+            for part in header.split(";"):
+                item = part.strip()
+                if item.lower().startswith("max-age="):
+                    try:
+                        keep = int(item.split("=", 1)[1])
+                    except ValueError:
+                        pass
+        self.cookie = value
+        self.expires = time.time() + keep
+        if data.get("login_token"):
+            self.login_token = str(data["login_token"])
+        self._save_state()
+        return True
+
+    def _clear_cookie(self) -> None:
+        self.cookie = ""
+        self.expires = 0.0
+        self._save_state()
+
+    async def _api(
+        self, method: str, path: str, *, params=None, body=None
+    ) -> tuple[bool, dict[str, Any], str]:
+        """需登录的接口调用：Cookie 过期或 401 时用 login_token 自动重登一次。"""
+        if not self.logged_in:
+            ok, msg = await self.login_auto()
+            if not ok:
+                return False, {}, msg
+        for attempt in range(2):
+            resp, data, msg = await self._send(method, path, params=params, body=body)
+            if resp is None:
+                return False, {}, msg
+            if resp.status_code == 401 and attempt == 0:
+                logger.warning("煌秋登录态失效，尝试用登录令牌重新登录")
+                self._clear_cookie()
+                ok, login_msg = await self.login_auto()
+                if not ok:
+                    return False, {}, login_msg
+                continue
+            if resp.status_code == 403:
+                return False, data, msg or "插件账号没有煌秋 API 权限，请联系开发者"
+            return bool(data.get("ok")), data, msg or "未知错误"
+        return False, {}, "煌秋登录态失效，请管理员使用 /图鉴账户登录 重新登录"
+
+    # ---------- 账户 ----------
+
+    async def send_email_code(self) -> tuple[bool, str]:
+        """让煌秋把登录验证码发到账号绑定的 QQ 邮箱。"""
+        if not self.configured:
+            return False, "未配置煌秋账号或密码"
+        resp, data, msg = await self._send(
+            "POST",
+            USER_EMAIL_CODE,
+            body={"account": self.account, "password": self.passwd},
+            with_cookie=False,
+        )
+        if resp is None or not data.get("ok"):
+            return False, msg or "验证码发送失败"
+        return True, f"验证码已发送至 {data.get('email') or '账号绑定邮箱'}"
+
+    async def login(self, email_code: str = "") -> tuple[bool, str]:
+        """登录：给了 email_code 用验证码，否则用已保存的 login_token。"""
+        if not self.configured:
+            return False, "未配置煌秋账号或密码"
+        body: dict[str, str] = {"account": self.account, "password": self.passwd}
+        if email_code:
+            body["email_code"] = email_code.strip()
+        elif self.login_token:
+            body["login_token"] = self.login_token
+        else:
+            return False, "还没有登录令牌，请管理员使用 /图鉴账户登录 完成验证码登录"
+
+        resp, data, msg = await self._send(
+            "POST", USER_LOGIN, body=body, with_cookie=False
+        )
+        if resp is None or not data.get("ok"):
+            return False, msg or "登录失败"
+        if not self._apply_login(resp, data):
+            return False, "登录成功，但没有拿到登录 Cookie"
+        logger.info(f"煌秋账户 {self.account} 登录成功")
+        if not self.login_token:
+            ok, token_msg = await self.refresh_login_token()
+            if not ok:
+                logger.warning(f"登录令牌获取失败，下次将无法自动登录: {token_msg}")
+        return True, "登录成功"
+
+    async def login_auto(self) -> tuple[bool, str]:
+        """有有效 Cookie 直接返回，否则用 login_token 换新 Cookie。"""
+        async with self._login_lock:
+            if self.logged_in:
+                return True, "客户端已登录"
+            if not self.configured:
+                return False, "插件未配置煌秋账号，请联系管理员"
+            return await self.login()
+
+    async def refresh_login_token(self) -> tuple[bool, str]:
+        """重新生成 login_token（旧令牌作废）。"""
+        if not self.logged_in:
+            return False, "未登录，无法更新登录令牌"
+        resp, data, msg = await self._send("POST", USER_LOGIN_TOKEN)
+        if resp is None or not data.get("ok") or not data.get("login_token"):
+            return False, msg or "登录令牌更新失败"
+        self.login_token = str(data["login_token"])
+        self._save_state()
+        return True, "登录令牌已更新"
+
+    # ---------- 兽兽图鉴 ----------
+
+    async def random(self) -> Result:
+        ok, data, msg = await self._api("GET", FURIMG_RANDOM)
+        return ok, msg, data.get("item") or {}
+
+    async def query(self, model: int, data: str = "", type: str | None = None) -> Result:
+        """model 0 按名称（data 空则随机）/ 1 按 sid；type 留空不限类型。"""
+        params = {"model": str(model), "data": data}
+        if type is not None:
+            params["type"] = type
+        ok, body, msg = await self._api("GET", FURIMG_QUERY, params=params)
+        return ok, msg, body.get("item") or {}
+
+    async def submit(self, payload: dict) -> tuple[bool, str]:
+        """把本地已审核通过的投稿提交到煌秋（煌秋侧默认进入待审核）。"""
+        data_dir = plugin_config.DATA_DIR
+        if data_dir is None:
+            return False, "无法读取数据存储路径，数据路径未初始化"
+        img_type = TYPE_BY_CODE.get(str(payload.get("type")))
+        if not img_type:
+            return False, f"投稿类型无效: {payload.get('type')}"
+        try:
+            content = (data_dir / str(payload["path"])).read_bytes()
+        except (KeyError, OSError) as e:
+            return False, f"投稿图片读取失败: {e}"
+        if len(content) > MAX_IMAGE_BYTES:
+            return False, "图片超过 15MB 限制"
+        ok, data, msg = await self._api(
+            "POST",
+            FURIMG_SUBMIT,
+            body={
+                "furry_name": str(payload.get("name") or ""),
+                "img_type": img_type,
+                "image_base64": base64.b64encode(content).decode("ascii"),
+                "message": str(payload.get("suggest") or ""),
+            },
+        )
+        if ok:
+            return True, f"{msg}（煌秋编号 #{data.get('id')}）"
+        return False, msg
+
+    @staticmethod
+    def build_message(result: Result, mode: str) -> list:
+        """把一条查询结果组成消息链。"""
+        ok, msg, item = result
+        if not ok or not item:
+            return [Comp.Plain(msg or "没有查询到图片")]
+        chain = [
+            Comp.Plain("======兽兽图鉴======\n"),
+            Comp.Plain(f"名称: {item.get('furry_name') or ''}\n"),
+            Comp.Plain(f"SID: {item.get('id')}\n"),
+            Comp.Plain(f"类型: {item.get('img_type') or ''}\n"),
+            Comp.Plain(f"搜索方式: 【{mode}】\n"),
+            Comp.Plain(f"热度: {item.get('heat', 0)}\n"),
+            Comp.Plain(f"留言: {item.get('message') or '无'}\n"),
         ]
-
-    async def API_Data(self, text: str, type: int) -> list:
-        """消息构建，总处理
-        type [0:随机搜索, 1:sid搜索, 2:名称搜索]
-        """
-        if type == 0:
-            data = await self.pictures_sid(text)
-            return await self.goujian(data, 0)
-        elif type == 1:
-            data = await self.pictures_sid(text)
-            return await self.goujian(data, 1)
-        elif type == 2:
-            data = await self.pictures_name(text)
-            return await self.goujian(data, 2)
+        if item.get("image"):
+            chain.append(Comp.Image.fromURL(item["image"]))
         else:
-            return [Comp.Plain("无效的搜索类型")]
+            chain.append(Comp.Plain("（图片链接生成失败）\n"))
+        chain.append(Comp.Plain("======FurBot======"))
+        return chain
 
 
 class Image_Upload_Data_Process:
@@ -242,325 +427,13 @@ class Image_Upload_Data_Process:
                 return False
 
         logger.info(
-            f"兽云祭投稿数据已保存：id={next_id} json={dst_json} image={dst_image}"
+            f"兽兽图鉴投稿数据已保存：id={next_id} json={dst_json} image={dst_image}"
         )
         return True
 
 
-class Account_System:
-    def __init__(self):
-        self.cookies_q = {}
-        self.dir_path: Path | None = plugin_config.DATA_DIR
-        self.account = None
-        self.passwd = None
-        self.mailbox = None
-        self.token = None
-        self.api_timeout = 30.0  # 默认超时时间
-
-    def path_temp(self):
-        if self.dir_path == None:
-            self.dir_path = plugin_config.DATA_DIR
-        return self.dir_path
-
-    async def read_config(self, config: AstrBotConfig):
-        self.account = config.get("account", None)
-        self.passwd = config.get("password", None)
-        self.mailbox = config.get("mailbox", None)
-
-        # 读取 API 超时配置，若不是合法数字则使用默认值
-        timeout_config = config.get("api_timeout", 30.0)
-        try:
-            timeout_value = float(timeout_config)
-            # 确保超时时间为正数
-            if timeout_value > 0:
-                self.api_timeout = timeout_value
-                logger.info(f"API超时时间设置为: {self.api_timeout}秒")
-            else:
-                logger.warning(
-                    f"API超时时间配置无效（{timeout_config}），必须为正数，使用默认值: 30.0秒"
-                )
-                self.api_timeout = 30.0
-        except (ValueError, TypeError):
-            logger.warning(
-                f"API超时时间配置无效（{timeout_config}），使用默认值: 30.0秒"
-            )
-            self.api_timeout = 30.0
-
-        return {
-            "account": self.account,
-            "password": self.passwd,
-            "mailbox": self.mailbox,
-        }
-
-    async def read_token(self):
-        """从插件数据路径加载token"""
-        if self.dir_path is None:
-            logger.warning("正在初始化token的数据路径")
-            self.path_temp()
-
-        # 类型窄化：此时 self.dir_path 确定不是 None
-        assert self.dir_path is not None
-        token_file = self.dir_path / "resources" / "syj_config" / "token"
-        if token_file.is_file():
-            with open(token_file, encoding="utf_8") as r:
-                y = r.read().strip()
-                self.token = y
-                logger.warning(f"自动加载key成功:{y}")
-
-    async def w_token(self, token):
-        """更新令牌函数"""
-        if self.dir_path is None:
-            logger.warning("数据目录未初始化，无法写入token")
-            self.path_temp()
-
-        # 类型窄化：此时 self.dir_path 确定不是 None
-        assert self.dir_path is not None
-        token_file = self.dir_path / "resources" / "syj_config" / "token"
-
-        # 获取上一级文件夹
-        parent_folder = os.path.dirname(token_file)
-        if os.path.isdir(parent_folder):
-            with open(token_file, "w", encoding="utf_8") as w:
-                self.token = f"{token}"
-                w.write(token)
-            return True
-        else:
-            logger.error("token写入文件失败，缓存路径未加载成功，请重启程序")
-            return False
-
-    async def register(self, proving):
-        """调用注册接口"""
-        try:
-            async with httpx.AsyncClient(timeout=None) as client:
-                register = await client.post(
-                    url=REGISTER,
-                    cookies=self.cookies_q,
-                    data={
-                        "account": self.account,
-                        "password": self.passwd,
-                        "mailbox": self.mailbox,
-                        "proving": str(proving),
-                    },
-                )
-                if register.status_code == 200:
-                    data = register.json()
-                    print(data)
-                    if data["code"] == "10100":
-                        return "注册成功"
-                    return data["msg"]
-
-        except Exception as e:
-            logger.error(f"注册接口调用异常: {str(e)}")
-            return False
-
-    async def check_image(self, img_path):
-        """获取兽云祭图片验证码"""
-        try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
-                check = await client.get(url=CHECK, cookies=self.cookies_q)
-                try:
-                    image = check.content
-                    key = check.cookies["PHPSESSID"]
-                    self.cookies_q["PHPSESSID"] = key
-                except KeyError:
-                    logger.warning("二次获取图片验证码,将不写入cookie")
-                    key = None
-            with open(img_path, "wb") as file:
-                file.write(image)
-            return True
-        except Exception as e:
-            logger.error(f"图片验证码获取失败: {str(e)}")
-            return False
-
-    async def login_auto(self):
-        """自动登录函数"""
-        # 检查账号密码是否已配置
-        if not self.account or not self.passwd:
-            logger.warning("账号或密码未配置，无法进行自动登录")
-            return False
-
-        try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
-                a = await client.post(
-                    url=LOGIN,
-                    cookies=self.cookies_q,
-                    data={
-                        "account": self.account,
-                        "password": self.passwd,
-                        "model": 1,
-                        "token": self.token,
-                    },
-                )
-        except TimeoutError:
-            logger.error("登录API访问超时")
-            return False
-        except Exception as e:
-            logger.error(f"登录请求发送失败: {e}")
-            return False
-        else:
-            if a.status_code == 200:
-                data = a.json()
-                if data["code"] == "10000":
-                    cookie = a.cookies
-                    logger.info(f"兽云祭账户{self.account}登录成功,正在更新cookie")
-                    self.cookies_q = {
-                        "Token": cookie["Token"],
-                        "PHPSESSID": cookie["PHPSESSID"],
-                        "User": cookie["User"],
-                    }
-                    return "登录成功"
-                elif data["code"] == "10020":
-                    logger.info("兽云祭账户重复登录")
-                    return "客户端已登录"
-                else:
-                    logger.warning(f"自动登录失败！！！\n{data['msg']}")
-                    return False
-            else:
-                logger.warning(f"自动登录请求异常， http 状态码: {a.status_code}")
-                return False
-
-    async def login(self, key: str) -> str:
-        # 检查账号密码是否已配置
-        if not self.account or not self.passwd:
-            logger.warning("账号或密码未配置，无法进行登录")
-            return "账号或密码未配置，请在配置文件中填写"
-
-        try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
-                login_data = await client.post(
-                    url=LOGIN,
-                    cookies=self.cookies_q,
-                    data={
-                        "account": self.account,
-                        "password": self.passwd,
-                        "model": 0,
-                        "proving": key,
-                    },
-                )
-        except TimeoutError:
-            logger.error("登录API访问超时")
-            return "登录API访问超时"
-        except Exception as e:
-            logger.error(f"登录请求发送失败: {e}")
-            return f"登录请求发送失败: {e}"
-        else:
-            if login_data.status_code == 200:
-                data = login_data.json()
-                cookie = login_data.cookies
-                if data["code"] == "10000":
-                    logger.info(f"兽云祭账户{self.account}登录成功,正在更新cookie")
-                    self.cookies_q = {
-                        "Token": cookie["Token"],
-                        "PHPSESSID": cookie["PHPSESSID"],
-                        "User": cookie["User"],
-                    }
-                    return "登录成功"
-                else:
-                    self.cookies_q = {}
-                    logger.warning(
-                        f"兽云祭登录失败\n响应码:{data['code']}\n状态:{data['msg']}"
-                    )
-                    return f"响应码:{data['code']}\n状态:{data['msg']}"
-            else:
-                logger.warning(
-                    f"兽云祭登录API请求失败\nHTTP响应码:{login_data.status_code}"
-                )
-                return "登录请求发送失败"
-
-    async def login_token(self, id: int):
-        """登录令牌获取函数"""
-        url = TKAPPLY if id == 1 else TKQUERY
-        try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
-                token_data = await client.get(url, cookies=self.cookies_q)
-        except Exception as e:
-            logger.error(f"获取令牌失败！！{e}")
-            return False
-        else:
-            if token_data.status_code == 200:
-                data = token_data.json()
-                if data["code"] == "12000":
-                    logger.info("唯一登录令牌重新获取")
-                    return data["token"]
-                elif data["code"] == "12100":
-                    logger.info("唯一登录令牌读取成功")
-                    return data["token"]
-                elif data["code"] == "11101":
-                    logger.info("cookie丢失")
-                    return False
-                else:
-                    logger.warning(f"唯一登录令牌获取失败！！！{data['msg']}")
-                    return False
-            else:
-                logger.warning(
-                    f"兽云祭唯一登录令牌请求失败\nHTTP响应码:{token_data.status_code}"
-                )
-                return False
-
-    async def image_upload(self, data: dict) -> tuple[bool, str]:
-        """图片上传函数
-
-        Returns:
-            (success, message): success is True only when the API responds
-            with HTTP 200 and a body code of "20000". All other paths
-            (timeout, network error, non-200, business code != 20000) return
-            (False, message). The caller must use this flag to decide whether
-            to advance the local entry's state.
-        """
-        data_dir: Path | None = plugin_config.DATA_DIR
-        if data_dir is None:
-            logger.error("数据保存路径读取异常，数据路径未初始化")
-            return False, "无法读取数据存储路径，数据路径未初始化"
-
-        async with aiofiles.open(data_dir / str(data["path"]), "rb") as url:
-            img_bytes = await url.read()
-
-        # 用落盘时保留的扩展名决定 multipart filename 与 Content-Type，
-        # 后缀未知时回落到通用 application/octet-stream，避免硬编码 image/png
-        # 与实际字节不一致而被服务端拒绝。
-        filename = Path(str(data["path"])).name
-        guessed_mime, _ = guess_type(filename)
-        mime_type = guessed_mime or "application/octet-stream"
-
-        try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
-                login_data = await client.post(
-                    url=UPLOAD_URL,
-                    cookies=self.cookies_q,
-                    data={
-                        "name": str(data["name"]),
-                        "type": str(data["type"]),
-                        "suggest": str(data["suggest"]),
-                        "power": 1,
-                    },
-                    files={
-                        "file": (filename, img_bytes, mime_type),
-                    },
-                )
-        except TimeoutError:
-            logger.error("图片上传接口访问超时")
-            return False, "图片上传接口访问超时"
-        except Exception as e:
-            logger.error(f"投稿请求发送失败: {e}")
-            return False, f"投稿请求发送失败: {e}"
-        else:
-            if login_data.status_code == 200:
-                resp_json = login_data.json()
-                msg = f"响应码:{resp_json['code']}\n状态:{resp_json['msg']}"
-                if str(resp_json.get("code")) == "20000":
-                    return True, msg
-                return False, msg
-            logger.warning(
-                f"兽云祭上传接口请求失败\nHTTP响应码:{login_data.status_code}"
-            )
-            return False, f"投稿请求异常{login_data}"
-
-
-syj = Fox()
-"""兽云祭基础实现"""
-
-account_system = Account_System()
-"""账户管理系统实现"""
+huangqiu = Huangqiu()
+"""煌秋 open_api 客户端（登录态 + 兽兽图鉴）"""
 
 I_U_D_P = Image_Upload_Data_Process()
 """图片上传落盘实现（持有跨调用共享的 asyncio.Lock，必须以单例使用）"""

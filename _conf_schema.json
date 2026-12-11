@@ -1,9 +1,25 @@
 {
+    "base_url": {
+        "description": "煌秋 API 地址",
+        "hint": "煌秋 open_api 根地址，一般不用改",
+        "type": "string",
+        "default": "https://qqbot.fur-bot.com"
+    },
+    "account": {
+        "description": "煌秋账号",
+        "hint": "插件使用的煌秋账号，需开发者及以上身份（联系开发者申请），不能用管理员账号",
+        "type": "string"
+    },
+    "password": {
+        "description": "煌秋账号密码",
+        "hint": "上面煌秋账号的密码",
+        "type": "string"
+    },
     "auto_login": {
-        "description": "是否启用开启自动登录",
-        "hint": "每次启动插件的时候自动登录账号",
+        "description": "是否启用自动登录",
+        "hint": "插件启动时用已保存的登录令牌自动登录；首次需管理员用 /图鉴账户登录 完成邮件验证码登录",
         "type": "bool",
-        "default": false
+        "default": true
     },
     "api_timeout": {
         "description": "API请求超时时间（秒）",
@@ -13,45 +29,8 @@
     },
     "group_shenhe": {
         "description": "审核群号",
-        "hint": "这里填写的为你接受图片审核的群号的地方",
+        "hint": "登录、令牌和本地审核等管理指令只能在这里填写的群里使用",
         "type": "list",
         "default": []
-    },
-    "account": {
-        "description": "兽云祭账户",
-        "hint": "你注册的兽云祭账户信息",
-        "type": "string"
-    },
-    "password": {
-        "description": "兽云祭账户密码",
-        "hint": "你注册的兽云祭账户密码",
-        "type": "string"
-    },
-    "mailbox": {
-        "description": "注册邮箱",
-        "hint": "你的邮箱",
-        "type": "string"
-    },
-    "image_config": {
-        "description": "图片令牌配置项",
-        "type": "object",
-        "hint": "这里填写的是令牌模式所要用到的配置项，需要生成后手动填写，注意该令牌非唯一登录令牌",
-        "items": {
-            "token": {
-                "description": "令牌token",
-                "type": "string",
-                "hint": "你申请的令牌"
-            },
-            "token_user": {
-                "description": "令牌账户",
-                "type": "string",
-                "hint": "你自己生成的令牌账户"
-            },
-            "token_key": {
-                "description": "令牌密码",
-                "type": "string",
-                "hint": "你自己生成的令牌的密码"
-            }
-        }
     }
 }

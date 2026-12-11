@@ -13,27 +13,28 @@ from astrbot.core.utils.session_waiter import (
 )
 
 from . import config as plugin_config
-from .fox import account_system, syj, I_U_D_P
+from .config import MESSAGE_MAX_LEN, TYPE_BY_CODE
+from .fox import I_U_D_P, huangqiu
 
 
 @register(
     "astrbot_plugin_Furimg_Cloud",
     "huilongxiji",
-    "兽云祭对接插件插件",
-    "1.3.0"
+    "煌秋兽兽图鉴对接插件",
+    "2.0.0"
 )
 class FoxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
 
-        logger.info("正在初始化兽云祭插件...")
+        logger.info("正在初始化兽兽图鉴插件...")
 
         # 设置数据目录为AstrBot官方推荐的数据存储路径
         # 通过StarTools获取官方数据存储路径
         try:
             data_dir = StarTools.get_data_dir(plugin_config.PLUGIN_NAME)
-            logger.info(f"兽云祭插件数据目录: {data_dir}")
+            logger.info(f"兽兽图鉴插件数据目录: {data_dir}")
 
             # 修改常量模块中的DATA_DIR
             plugin_config.DATA_DIR = data_dir
@@ -67,7 +68,7 @@ class FoxPlugin(Star):
             resources_dir.mkdir(exist_ok=True)
 
             # 创建账户信息储存目录
-            config_dir = resources_dir / "syj_config"
+            config_dir = resources_dir / "fi_config"
             config_dir.mkdir(exist_ok=True)
 
             # 创建用于存放投稿数据的目录
@@ -93,334 +94,197 @@ class FoxPlugin(Star):
             logger.error(f"错误详情: {traceback.format_exc()}")
 
     async def initialize(self):
-        """可选择实现异步的插件初始化方法，当实例化该插件类之后会自动调用该方法。"""
-        await account_system.read_token()  # 自动加载token
-        await account_system.read_config(config=self.config)  # 载入账户信息
+        """载入配置与本地登录态；开启自动登录时用登录令牌换 Cookie。"""
+        await huangqiu.read_config(config=self.config)
+        huangqiu.load_state()
 
-        if self.config.get("auto_login", False):
-            # 检查账号密码是否已配置
-            if not account_system.account or not account_system.passwd:
-                logger.warning("未配置兽云祭账号或密码，跳过自动登录")
-                logger.warning("请在插件配置文件中填写 account 和 password 参数")
-                return
+        if not self.config.get("auto_login", False):
+            return
+        if not huangqiu.configured:
+            logger.warning("未配置煌秋账号或密码，跳过自动登录")
+            return
+        ok, msg = await huangqiu.login_auto()
+        if ok:
+            logger.info(f"煌秋账户自动登录成功: {msg}")
+        else:
+            logger.warning(f"煌秋账户自动登录失败: {msg}")
 
-            zd = await account_system.login_auto()
-            if zd:
-                logger.info("兽云祭账户自动登录成功")
-            else:
-                logger.error(f"读取到全局变量为：{account_system.cookies_q}")
-                logger.error(f"读取到唯一登录令牌为：{account_system.token}")
+    @staticmethod
+    def _arg(message_str: str, command: str) -> str:
+        """取指令后的参数文本。"""
+        match = re.search(rf"^{command}\s*(.*)$", message_str or "", re.S)
+        return match.group(1).strip() if match else ""
 
     @filter.command("随机兽图")
     async def fox_random_furry(self, event: AstrMessageEvent):
-        """这个指令是随机获取兽图的指令"""
-        logger.info("<兽云祭系统>[随机兽图:-->随机查询]: ")
-        code, msg, json = await syj.random_data()
-        if code:
-            sid = str(json["picture"]["id"])
-            data = await syj.API_Data(sid, 0)
-        else:
-            data: list = [
-                Comp.Plain(msg)
-            ]
-        yield event.chain_result(data)
+        """随机获取一张兽图"""
+        logger.info("<兽兽图鉴>[随机兽图:-->随机查询]")
+        result = await huangqiu.random()
+        yield event.chain_result(huangqiu.build_message(result, "随机搜索"))
 
     @filter.command("来只")
     async def fox_laizhi(self, event: AstrMessageEvent):
-        """这个是来仅根据sid或者图片名称来获取图片的指令"""
-        message_str = event.message_str
-        if message_str == "来只":
+        """根据 sid 或名称获取图片，不限类型"""
+        text = self._arg(event.message_str, "来只")
+        if not text:
             yield event.plain_result(
                 "<缺少参数>\n"
                 "请携带参数使用哦\n"
                 "例如:\n"
                 "/来只 123  或  /来只 名称\n"
-                "“来只”后面的sid或者名称需要用空格隔开\n"
-                "**空格此只能携带一个参数哦"
+                "“来只”后面的sid或者名称需要用空格隔开"
             )
             return
-        pattern = r"^来只\s*(.*)$"  # rf"^来只\s*(.*?)(?:\s|$)"
-        match = re.search(pattern, message_str)
-        text = match.group(1) if match else ""
         if text.isdigit():
-            logger.info(f"<兽云祭系统>[来只:-->SID精确查询]: {text}")
-            data = await syj.API_Data(text=text, type=1)
+            logger.info(f"<兽兽图鉴>[来只:-->SID精确查询]: {text}")
+            result = await huangqiu.query(model=1, data=text)
+            mode = "sid搜索"
         else:
-            logger.info(f"<兽云祭系统>[来只:-->名称模糊查询]: {text}")
-            data = await syj.API_Data(text=text, type=2)
-        yield event.chain_result(data)
+            logger.info(f"<兽兽图鉴>[来只:-->名称模糊查询]: {text}")
+            result = await huangqiu.query(model=0, data=text)
+            mode = "名称搜索"
+        yield event.chain_result(huangqiu.build_message(result, mode))
 
     @filter.command("来只毛")
     async def fox_laizhimao(self, event: AstrMessageEvent):
-        """这个指令是根据名称查询毛毛图片，不携带名称则为随机获取"""
-        message_str = event.message_str
-        _type = "1"
-
-        if message_str == "来只毛":
-            logger.info("<兽云祭系统>[来只毛:-->随机查询]: ")
-            code, msg, json = await syj.random_data(type=_type)
-        else:
-            pattern = r"^来只毛\s*(.*)$"
-            match = re.search(pattern, message_str)
-            text = match.group(1) if match else ""
-            logger.info(f"<兽云祭系统>[来只毛:-->毛图名称模糊查询]: {text}")
-            code, msg, json = await syj.random_data(type=_type, name=text)
-
-        data: list = [
-            Comp.Plain(msg)
-        ]
-
-        if code:
-            sid = str(json["picture"]["id"])
-            data = await syj.API_Data(sid, 0)
-
-        yield event.chain_result(data)
+        """按名称查询毛毛照片，不携带名称则随机"""
+        text = self._arg(event.message_str, "来只毛")
+        logger.info(f"<兽兽图鉴>[来只毛:-->毛毛照片查询]: {text}")
+        result = await huangqiu.query(model=0, data=text, type="1")
+        yield event.chain_result(
+            huangqiu.build_message(result, "名称搜索" if text else "随机搜索")
+        )
 
     @filter.command("来只兽")
     async def fox_laizhishou(self, event: AstrMessageEvent):
-        """这个指令是根据名称查询兽兽图片，不携带名称则为随机获取"""
-        message_str = event.message_str
-        _type = "2"
+        """按名称查询自设稿件（兽兽插画），不携带名称则随机"""
+        text = self._arg(event.message_str, "来只兽")
+        logger.info(f"<兽兽图鉴>[来只兽:-->自设稿件查询]: {text}")
+        result = await huangqiu.query(model=0, data=text, type="0")
+        yield event.chain_result(
+            huangqiu.build_message(result, "名称搜索" if text else "随机搜索")
+        )
 
-        if message_str == "来只兽":
-            logger.info("<兽云祭系统>[来只兽:-->随机查询]: ")
-            code, msg, json = await syj.random_data(type=_type)
-        else:
-            pattern = r"^来只兽\s*(.*)$"
-            match = re.search(pattern, message_str)
-            text = match.group(1) if match else ""
-            logger.info(f"<兽云祭系统>[来只兽:-->插画名称模糊查询]: {text}")
-            code, msg, json = await syj.random_data(type=_type, name=text)
-
-        data: list = [
-            Comp.Plain(msg)
-        ]
-
-        if code:
-            sid = str(json["picture"]["id"])
-            data = await syj.API_Data(sid, 0)
-
-        yield event.chain_result(data)
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("兽云验证码")
-    async def fox_chack_image(self, event: AstrMessageEvent):
-        """获取一张验证码图片"""
-        if not await self._is_audit_group(event):
-            yield event.plain_result("当前群聊无权限使用此指令")
-            return
-        if plugin_config.DATA_DIR is None:
-            yield event.plain_result("数据目录未初始化，无法获取验证码")
-            return
-
-        assert plugin_config.DATA_DIR is not None
-        check_path = plugin_config.DATA_DIR / "resources" / "验证码.jpg"
-        await account_system.check_image(img_path=str(check_path))
-        yield event.image_result(str(check_path))
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("兽云注册")
+    @filter.command("图鉴账户注册")
     async def fox_zhuce(self, event: AstrMessageEvent):
-        """用来注册兽云祭账号"""
+        """说明如何注册煌秋账号"""
+        yield event.plain_result(
+            "兽兽图鉴账号需在煌秋注册：\n"
+            "1. 联系开发者（QQ：3119936551）；或搜索「煌秋」官机，把它拉入当前群聊后，使用官机的注册指令注册。\n"
+            "2. 注册时请联系开发者申请权限。\n"
+            "注册并开通权限后才可以上传投稿，不注册只能看图哦~"
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("图鉴账户验证码")
+    async def fox_chack_image(self, event: AstrMessageEvent):
+        """让煌秋把登录验证码发到插件账号绑定的 QQ 邮箱"""
         if not await self._is_audit_group(event):
             yield event.plain_result("当前群聊无权限使用此指令")
             return
-        try:
-            if plugin_config.DATA_DIR is None:
-                yield event.plain_result("数据目录未初始化，无法进行登录")
-                return
-
-            # 检查账号密码是否已配置
-            if (
-                not account_system.account
-                or not account_system.passwd
-                or not account_system.mailbox
-            ):
-                yield event.plain_result(
-                    "未配置兽云祭账号或密码或邮箱！\n"
-                    "请在插件配置文件中填写以下信息：\n"
-                    "- account: 兽云祭账户\n"
-                    "- password: 兽云祭账户密码\n"
-                    "- mailbox: 你自己的邮箱"
-                )
-                return
-
-            assert plugin_config.DATA_DIR is not None
-            yield event.plain_result("准备注册流程ing")
-            chack_dir = str(plugin_config.DATA_DIR) + "/resources/验证码.jpg"
-
-            @session_waiter(timeout=60, record_history_chains=False)
-            async def empty_mention_waiter(
-                controller: SessionController,
-                event: AstrMessageEvent
-            ):
-                user_msg = event.message_str
-
-                if user_msg == "退出":  # 假设用户想主动退出，输入了 "退出"
-                    await event.send(event.plain_result("已退出注册流程"))
-                    controller.stop()  # 停止会话控制器，会立即结束。
-                    return
-
-                if (
-                    register_msg := await account_system.register(str(user_msg))
-                ) == "注册成功":
-                    await event.send(
-                        event.plain_result("注册成功\n请使用“兽云登录”指令来装载账号吧")
-                    )
-                    controller.stop()  # 停止会话控制器，会立即结束。
-                    return
-
-                if register_msg != "注册成功":
-                    await account_system.check_image(img_path=str(chack_dir))
-                    await event.send(event.plain_result(str(register_msg)))
-                    await event.send(event.image_result(str(chack_dir)))
-                    return
-
-                controller.keep(
-                    timeout=60, reset_timeout=True
-                )  # 重置超时时间为 60s，如果不重置，则会继续之前的超时时间计时。
-
-            try:
-                yield event.plain_result("请发送下列验证码\n如需退出请输入“退出”")
-                await account_system.check_image(img_path=str(chack_dir))
-                yield event.image_result(str(chack_dir))
-                await empty_mention_waiter(event)
-            except TimeoutError as _:  # 当超时后，会话控制器会抛出 TimeoutError
-                yield event.plain_result("等待时间超过60秒，自动结束进程！")
-            except Exception as e:
-                yield event.plain_result("发生错误，请联系管理员: " + str(e))
-            finally:
-                event.stop_event()
-        except Exception as e:
-            logger.error("注册流程异常: " + str(e))
+        ok, msg = await huangqiu.send_email_code()
+        yield event.plain_result(msg if ok else f"验证码发送失败：{msg}")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("兽云登录")
+    @filter.command("图鉴账户登录")
     async def fox_login(self, event: AstrMessageEvent):
-        """兽云祭账户登录功能，流程式问答结构"""
+        """煌秋账户登录：先尝试登录令牌，失败则走邮件验证码"""
         if not await self._is_audit_group(event):
             yield event.plain_result("当前群聊无权限使用此指令")
             return
+        if not huangqiu.configured:
+            yield event.plain_result(
+                "未配置煌秋账号或密码！\n"
+                "请在插件配置中填写：\n"
+                "- account: 煌秋账号（需开发者及以上身份）\n"
+                "- password: 煌秋账号密码"
+            )
+            return
+
+        if huangqiu.login_token:
+            ok, msg = await huangqiu.login()
+            if ok:
+                yield event.plain_result("登录成功（已使用登录令牌）")
+                return
+            yield event.plain_result(f"登录令牌登录失败：{msg}\n改用邮件验证码登录")
+
+        ok, msg = await huangqiu.send_email_code()
+        if not ok:
+            yield event.plain_result(f"验证码发送失败：{msg}")
+            return
+        yield event.plain_result(
+            f"{msg}\n请在 5 分钟内发送邮件里的 6 位验证码，如需退出请输入「退出」"
+        )
+
+        @session_waiter(timeout=300, record_history_chains=False)
+        async def code_waiter(controller: SessionController, event: AstrMessageEvent):
+            user_msg = (event.message_str or "").strip()
+            if user_msg == "退出":
+                await event.send(event.plain_result("已退出登录流程"))
+                controller.stop()
+                return
+            if not user_msg.isdigit():
+                await event.send(event.plain_result("请发送纯数字验证码，或输入「退出」"))
+                controller.keep(timeout=300, reset_timeout=True)
+                return
+            ok, login_msg = await huangqiu.login(email_code=user_msg)
+            if ok:
+                tip = "，下次可自动登录" if huangqiu.login_token else "，但登录令牌获取失败，下次需重新验证"
+                await event.send(event.plain_result(f"登录成功{tip}"))
+                controller.stop()
+                return
+            await event.send(event.plain_result(f"登录失败：{login_msg}"))
+            if "错误" in login_msg and "剩余" in login_msg:
+                controller.keep(timeout=300, reset_timeout=True)
+                return
+            controller.stop()
+
         try:
-            if plugin_config.DATA_DIR is None:
-                yield event.plain_result("数据目录未初始化，无法进行登录")
-                return
-
-            # 检查账号密码是否已配置
-            if not account_system.account or not account_system.passwd:
-                yield event.plain_result(
-                    "未配置兽云祭账号或密码！\n"
-                    "请在插件配置文件中填写以下信息：\n"
-                    "- account: 兽云祭账户\n"
-                    "- password: 兽云祭账户密码"
-                )
-                return
-
-            assert plugin_config.DATA_DIR is not None
-            check_path = plugin_config.DATA_DIR / "resources" / "验证码.jpg"
-            yield event.plain_result("开始登录流程Loding~~~")
-
-            @session_waiter(timeout=60, record_history_chains=False)
-            async def empty_mention_waiter(
-                controller: SessionController,
-                event: AstrMessageEvent
-            ):
-                user_msg = event.message_str
-
-                if user_msg == "退出":  # 假设用户想主动退出，输入了 "退出"
-                    await event.send(event.plain_result("已退出登录流程"))
-                    controller.stop()  # 停止会话控制器，会立即结束。
-                    return
-
-                if (
-                    login_msg := await account_system.login(str(user_msg))
-                ) == "登录成功":
-                    await event.send(event.plain_result("登录完成"))
-                    if token := await account_system.login_token(1):
-                        logger.info(f"令牌自动更新成功，新令牌为：{token}")
-                        await event.send(event.plain_result("令牌自动更新成功"))
-                    else:
-                        await event.send(
-                            event.plain_result(
-                                "令牌更新失败，请检查控制台输出，下次也将无法自动登录"
-                            )
-                        )
-                    controller.stop()  # 停止会话控制器，会立即结束。
-                    return
-
-                if login_msg != "登录成功":
-                    await account_system.check_image(img_path=str(check_path))
-                    await event.send(event.plain_result(str(login_msg)))
-                    await event.send(
-                        event.image_result(str(check_path))
-                    )  # 发送回复，不能使用 yield
-                    return
-
-                controller.keep(
-                    timeout=60, reset_timeout=True
-                )  # 重置超时时间为 60s，如果不重置，则会继续之前的超时时间计时。
-
-            try:
-                zd = await account_system.login_auto()
-                if zd:
-                    yield event.plain_result(zd)
-                else:
-                    yield event.plain_result(
-                        "自动登录失败，请发送下列验证码\n如需退出请输入退出二字"
-                    )
-                    await account_system.check_image(img_path=str(check_path))
-                    yield event.image_result(str(check_path))
-                    await empty_mention_waiter(event)
-            except TimeoutError as _:  # 当超时后，会话控制器会抛出 TimeoutError
-                yield event.plain_result("等待时间超过60秒，自动结束进程！")
-            except Exception as e:
-                yield event.plain_result("发生错误，请联系开发者: " + str(e))
-            finally:
-                event.stop_event()
+            await code_waiter(event)
+        except TimeoutError:
+            yield event.plain_result("等待验证码超时，已结束登录流程")
         except Exception as e:
-            logger.error("登录流程出错: " + str(e))
+            logger.error(f"登录流程出错: {e}")
+            yield event.plain_result("发生错误，请联系开发者: " + str(e))
+        finally:
+            event.stop_event()
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("兽云更新登录令牌")
+    @filter.command("图鉴账户更新登录令牌")
     async def fox_updata_token(self, event: AstrMessageEvent):
-        """兽云祭登录令牌更新指令"""
+        """重新生成煌秋登录令牌"""
         if not await self._is_audit_group(event):
             yield event.plain_result("当前群聊无权限使用此指令")
             return
-        token = await account_system.login_token(1)
-        if token:
-            status = await account_system.w_token(token)
-            if status:
-                yield event.plain_result("令牌更新完成")
-            else:
-                yield event.plain_result("缓存路径加载失败，请重启")
-        else:
-            yield event.plain_result("令牌更新失败，请检查控制台输出")
+        ok, msg = await huangqiu.login_auto()
+        if not ok:
+            yield event.plain_result(f"未登录：{msg}")
+            return
+        ok, msg = await huangqiu.refresh_login_token()
+        yield event.plain_result(msg if ok else f"令牌更新失败：{msg}")
 
-    @filter.command("兽云上传")
+    @filter.command("图片投稿")
     async def fox_upload_image(self, event: AstrMessageEvent):
-        """兽云祭图片上传"""
+        """兽兽图鉴图片投稿（先存本地，管理员审核后提交到煌秋）"""
         try:
             if plugin_config.DATA_DIR is None:
-                logger.warning("兽云祭数据目录未初始化，无法进行上传记录")
+                logger.warning("兽兽图鉴数据目录未初始化，无法进行上传记录")
                 yield event.plain_result("数据目录未初始化，无法进行上传记录")
                 return
 
             # 检查账号密码是否已配置
-            if not account_system.account or not account_system.passwd:
+            if not huangqiu.configured:
                 yield event.plain_result(
-                    "未配置兽云祭账号或密码！\n"
-                    "请在插件配置文件中填写以下信息：\n"
-                    "- account: 兽云祭账户\n"
-                    "- password: 兽云祭账户密码"
+                    "插件未配置煌秋账号，暂不能投稿。\n"
+                    "请管理员在插件配置中填写 account / password。"
                 )
                 return
 
             # 检查账户登录状态
-            ckq = account_system.cookies_q
-            if ckq == {}:
-                logger.warning("触发上传时未检测到登录状态")
-                yield event.plain_result("未检测到登录状态")
+            ok, login_msg = await huangqiu.login_auto()
+            if not ok:
+                logger.warning(f"触发上传时未登录煌秋: {login_msg}")
+                yield event.plain_result(f"插件未登录煌秋：{login_msg}")
                 return
 
             yield event.plain_result("开始投稿流程，可随时发送「退出」结束问答。")
@@ -437,7 +301,7 @@ class FoxPlugin(Star):
             max_retries = 3
             sess_timeout = 120
 
-            type_labels = ["设定图", "毛图", "插画"]
+            type_labels = [TYPE_BY_CODE[k] for k in ("0", "1", "2")]
 
             async def send_preview_and_ask_confirm(
                 controller: SessionController,
@@ -510,7 +374,7 @@ class FoxPlugin(Star):
                     "key": "type",
                     "prompt": (
                         "请输入投稿类型：\n"
-                        "[0: 设定图 / 1: 毛图 / 2: 插画]\n"
+                        "[0: 自设稿件 / 1: 毛毛照片 / 2: 官方设定]\n"
                         "（请发送纯数字 0、1 或 2）"
                     ),
                     "kind": "text",
@@ -531,10 +395,11 @@ class FoxPlugin(Star):
                     "prompt": (
                         "是否需要留言？\n"
                         "不需要请回复「无」；"
-                        "若需要请直接发送留言全文（纯文字）。"
+                        f"若需要请直接发送留言全文（纯文字，最多 {MESSAGE_MAX_LEN} 字）。"
                     ),
                     "kind": "text",
-                    "validator": lambda x: x.strip() != "",
+                    "validator": lambda x: x.strip() != ""
+                    and len(x.strip()) <= MESSAGE_MAX_LEN,
                     "normalize": lambda x: "" if x.strip() == "无" else x.strip(),
                     "conditional": None,
                 },
@@ -702,9 +567,9 @@ class FoxPlugin(Star):
             logger.error("图片上传功能异常: " + str(e))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
-    @filter.command("兽云本地审核")
+    @filter.command("本地审核")
     async def fox_shenhe(self, event: AstrMessageEvent):
-        """兽云祭本地投稿审核功能，用于处理投稿数据"""
+        """本地投稿审核：同意后提交到煌秋"""
         if not await self._is_audit_group(event):
             yield event.plain_result("当前群聊无权限使用此指令")
             return
@@ -715,20 +580,18 @@ class FoxPlugin(Star):
                 return
 
             # 检查账号密码是否已配置
-            if not account_system.account or not account_system.passwd:
+            if not huangqiu.configured:
                 yield event.plain_result(
-                    "未配置兽云祭账号或密码！\n"
-                    "请在插件配置文件中填写以下信息：\n"
-                    "- account: 兽云祭账户\n"
-                    "- password: 兽云祭账户密码"
+                    "插件未配置煌秋账号，暂不能投稿。\n"
+                    "请管理员在插件配置中填写 account / password。"
                 )
                 return
 
             # 检查账户登录状态
-            ckq = account_system.cookies_q
-            if ckq == {}:
-                logger.warning("触发审核时未检测到登录状态")
-                yield event.plain_result("未检测到登录状态")
+            ok, login_msg = await huangqiu.login_auto()
+            if not ok:
+                logger.warning(f"触发审核时未登录煌秋: {login_msg}")
+                yield event.plain_result(f"插件未登录煌秋：{login_msg}")
                 return
 
             user_data_dir = data_dir / "resources" / "upload" / "user_data"
@@ -738,7 +601,7 @@ class FoxPlugin(Star):
             current_idx = [0]
             retry_count = [0]
             pending_files: list[Path] = []
-            type_labels = ["设定图", "毛图", "插画"]
+            type_labels = [TYPE_BY_CODE[k] for k in ("0", "1", "2")]
 
             # Scan once at start; new uploads added during this session are
             # intentionally not picked up to keep behavior predictable.
@@ -896,9 +759,7 @@ class FoxPlugin(Star):
                     should_persist = False
                     if msg == "同意":
                         try:
-                            success, display = await account_system.image_upload(
-                                data=payload
-                            )
+                            success, display = await huangqiu.submit(payload)
                         except Exception as e:
                             logger.error(f"image_upload 调用异常: {e}")
                             success, display = False, f"提交时发生异常: {e}"
