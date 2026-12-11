@@ -21,7 +21,7 @@ from .fox import I_U_D_P, huangqiu
     "astrbot_plugin_Furimg_Cloud",
     "huilongxiji",
     "煌秋兽兽图鉴对接插件",
-    "2.0.0"
+    "2.0.1"
 )
 class FoxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):

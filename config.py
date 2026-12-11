@@ -30,7 +30,7 @@ MAX_IMAGE_BYTES = 15 * 1024 * 1024
 PLUGIN_NAME = "astrbot_plugin_Furimg_Cloud"  # 与 metadata.yaml 的 name 一致
 PLUGIN_AUTHOR = "huilongxiji"
 PLUGIN_DESC = "煌秋兽兽图鉴对接插件，用来获取一张精选的 furry 图片，可以是毛毛照片、自设稿件或官方设定，所有图片均来自群友投稿"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.1"
 PLUGIN_REPO = "https://github.com/huilongxiji/astrbot_plugin_Furimg_Cloud"
 
 # 路径常量
