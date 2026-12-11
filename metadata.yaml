@@ -4,3 +4,11 @@ desc: 煌秋兽兽图鉴对接插件，用来获取一张精选的 furry 图片�
 version: v2.0.1
 author: huilongxiji
 repo: https://github.com/huilongxiji/astrbot_plugin_Furimg_Cloud
+short_desc: 随机或按名称查看 furry 图片，支持投稿到煌秋兽兽图鉴。
+category: entertainment
+tags:
+  - furry
+  - 兽图
+  - 图片
+  - 煌秋
+astrbot_version: ">=4.0,<5"
