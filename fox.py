@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import shutil
+import ssl
 import time
 from pathlib import Path
 from typing import Any
@@ -133,21 +134,36 @@ class Huangqiu:
         with_cookie: bool = True,
     ) -> tuple[httpx.Response | None, dict[str, Any], str]:
         """发一次请求，返回 (响应, JSON, 错误文案)。网络层失败时响应为 None。"""
+        try:
+            host = httpx.URL(self.base_url).host
+        except httpx.InvalidURL:
+            return None, {}, "煌秋 API 地址无效，请管理员检查 base_url"
+        if not host:
+            return None, {}, "煌秋 API 地址无效，请管理员检查 base_url"
+        if host.rstrip(".") == "cloud.foxtail.cn":
+            return None, {}, (
+                f"旧图源已停运，请管理员将 base_url 改为 {DEFAULT_BASE_URL}，"
+                "配置煌秋账号后使用 /图鉴账户登录"
+            )
         cookies = {COOKIE_NAME: self.cookie} if with_cookie and self.cookie else None
         try:
-            async with httpx.AsyncClient(timeout=self.api_timeout) as client:
+            async with httpx.AsyncClient(timeout=self.api_timeout, cookies=cookies) as client:
                 resp = await client.request(
                     method,
                     self.base_url + path,
                     params=params,
                     json=body,
-                    cookies=cookies,
                 )
         except httpx.TimeoutException:
             logger.error(f"煌秋接口超时: {path}")
             return None, {}, "煌秋接口访问超时，请稍后再试"
         except httpx.HTTPError as e:
             logger.error(f"煌秋接口请求失败 {path}: {e}")
+            if (
+                isinstance(e.__cause__, ssl.SSLCertVerificationError)
+                or "CERTIFICATE_VERIFY_FAILED" in str(e)
+            ):
+                return None, {}, "煌秋接口证书校验失败，请管理员检查 base_url 和服务器证书"
             return None, {}, "煌秋接口请求失败，请查看控制台输出"
         try:
             data = resp.json()
@@ -208,7 +224,9 @@ class Huangqiu:
                 continue
             if resp.status_code == 403:
                 return False, data, msg or "插件账号没有煌秋 API 权限，请联系开发者"
-            return bool(data.get("ok")), data, msg or "未知错误"
+            if data.get("ok"):
+                return True, data, msg
+            return False, data, msg or "未知错误"
         return False, {}, "煌秋登录态失效，请管理员使用 /图鉴账户登录 重新登录"
 
     # ---------- 账户 ----------
@@ -259,7 +277,7 @@ class Huangqiu:
             if self.logged_in:
                 return True, "客户端已登录"
             if not self.configured:
-                return False, "插件未配置煌秋账号，请联系管理员"
+                return False, "请管理员先配置煌秋账号和密码，发送 /图鉴账户注册 查看步骤"
             return await self.login()
 
     async def refresh_login_token(self) -> tuple[bool, str]:
@@ -312,7 +330,8 @@ class Huangqiu:
             },
         )
         if ok:
-            return True, f"{msg}（煌秋编号 #{data.get('id')}）"
+            number = f"（煌秋编号 #{data['id']}）" if data.get("id") is not None else ""
+            return True, (msg or "已提交到煌秋，等待平台审核") + number
         return False, msg
 
     @staticmethod
@@ -342,6 +361,21 @@ class Image_Upload_Data_Process:
     def __init__(self):
         self._upload_lock = asyncio.Lock()
 
+    @staticmethod
+    def image_error(src: Path) -> str:
+        """预览和确认时都检查图片，避免缓存失效后仍然入队。"""
+        try:
+            if not src.is_file():
+                return "图片不可用，请重新发送"
+            size = src.stat().st_size
+        except OSError:
+            return "图片读取失败，请重新发送"
+        if size == 0:
+            return "图片为空，请重新发送"
+        if size > MAX_IMAGE_BYTES:
+            return "图片超过 15 MB，请压缩后重新发送"
+        return ""
+
     async def save(self, data: dict) -> bool:
         """
         投稿数据保存方式
@@ -356,8 +390,8 @@ class Image_Upload_Data_Process:
             logger.error("数据保存功能异常，图片数据路径为空")
             return False
         src = Path(src_raw)
-        if not src.is_file():
-            logger.error(f"数据保存功能异常，源图片不存在 {src}")
+        if error := self.image_error(src):
+            logger.error(f"投稿保存失败：{error}")
             return False
 
         ext = src.suffix.lower() or ".jpg"
@@ -402,28 +436,20 @@ class Image_Upload_Data_Process:
             payload["path"] = rel_image
             payload["code"] = 0
 
-            image_moved = False
-            json_written = False
             try:
-                shutil.move(str(src), str(dst_image))
-                image_moved = True
+                # 适配器返回的路径可能指向共享缓存，不能移走原文件。
+                shutil.copyfile(src, dst_image)
                 dst_json.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
-                json_written = True
             except Exception as e:
                 logger.error(f"用户上传数据存储过程异常: {e}")
-                if image_moved and dst_image.exists():
+                for partial in (dst_json, dst_image):
                     try:
-                        dst_image.unlink()
+                        partial.unlink(missing_ok=True)
                     except Exception as cleanup_err:
-                        logger.warning(f"清理图片失败: {cleanup_err}")
-                if json_written and dst_json.exists():
-                    try:
-                        dst_json.unlink()
-                    except Exception as cleanup_err:
-                        logger.warning(f"清理 JSON 失败: {cleanup_err}")
+                        logger.warning(f"清理投稿文件失败: {cleanup_err}")
                 return False
 
         logger.info(

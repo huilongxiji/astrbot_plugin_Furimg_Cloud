@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -9,12 +10,20 @@ from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core import AstrBotConfig
 from astrbot.core.utils.session_waiter import (
     SessionController,
+    SessionFilter,
     session_waiter,
 )
 
 from . import config as plugin_config
 from .config import MESSAGE_MAX_LEN, TYPE_BY_CODE
 from .fox import I_U_D_P, huangqiu
+
+
+class SenderSessionFilter(SessionFilter):
+    """群内的登录、投稿和审核问答只接收发起人的后续消息。"""
+
+    def filter(self, event: AstrMessageEvent) -> str:
+        return json.dumps(["furimg", event.unified_msg_origin, event.get_sender_id()])
 
 
 @register(
@@ -27,6 +36,7 @@ class FoxPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self._audit_lock = asyncio.Lock()
 
         logger.info("正在初始化兽兽图鉴插件...")
 
@@ -143,10 +153,12 @@ class FoxPlugin(Star):
     async def fox_zhuce(self, event: AstrMessageEvent):
         """说明如何注册煌秋账号"""
         yield event.plain_result(
-            "兽兽图鉴账号需在煌秋注册：\n"
-            "1. 联系开发者（QQ：3119936551）；或搜索「煌秋」官机，把它拉入当前群聊后，使用官机的注册指令注册。\n"
-            "2. 注册时请联系开发者申请权限。\n"
-            "注册并开通权限后才可以上传投稿，不注册只能看图哦~"
+            "普通用户可直接使用 /随机兽图 或 /图片投稿，无需单独注册。\n"
+            "机器人管理员首次配置：\n"
+            "1. 在 QQ 向「煌秋」官机发送 /注册，完成邮箱验证。\n"
+            "2. 联系开发者（QQ：3119936551）申请开发者权限。\n"
+            "3. 在插件配置填写煌秋账号、密码和审核会话（群号或 /sid 查到的 UMO）。\n"
+            "4. 超管在该会话发送 /图鉴账户登录，按提示回复邮件验证码。登录令牌由插件自动保存。"
         )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -170,8 +182,9 @@ class FoxPlugin(Star):
             yield event.plain_result(
                 "未配置煌秋账号或密码！\n"
                 "请在插件配置中填写：\n"
-                "- account: 煌秋账号（需开发者及以上身份）\n"
-                "- password: 煌秋账号密码"
+                "- account: 煌秋开发者账号（不能使用管理员账号）\n"
+                "- password: 煌秋账号密码\n"
+                "发送 /图鉴账户注册 查看注册和配置步骤。"
             )
             return
 
@@ -197,8 +210,8 @@ class FoxPlugin(Star):
                 await event.send(event.plain_result("已退出登录流程"))
                 controller.stop()
                 return
-            if not user_msg.isdigit():
-                await event.send(event.plain_result("请发送纯数字验证码，或输入「退出」"))
+            if not re.fullmatch(r"[0-9]{6}", user_msg):
+                await event.send(event.plain_result("请发送 6 位数字验证码，或输入「退出」"))
                 controller.keep(timeout=300, reset_timeout=True)
                 return
             ok, login_msg = await huangqiu.login(email_code=user_msg)
@@ -214,7 +227,7 @@ class FoxPlugin(Star):
             controller.stop()
 
         try:
-            await code_waiter(event)
+            await code_waiter(event, session_filter=SenderSessionFilter())
         except TimeoutError:
             yield event.plain_result("等待验证码超时，已结束登录流程")
         except Exception as e:
@@ -306,7 +319,7 @@ class FoxPlugin(Star):
                 )
                 await ev.send(
                     ev.plain_result(
-                        "请回复「确认」开始上传，或回复「取消」放弃本次投稿。"
+                        "请回复「确认」提交给本地管理员审核，或回复「取消」放弃本次投稿。"
                     )
                 )
                 controller.keep(timeout=sess_timeout, reset_timeout=True)
@@ -319,29 +332,10 @@ class FoxPlugin(Star):
                 """提交上传并返回状态"""
                 status = await I_U_D_P.save(data=data)
                 if status:
-                    await ev.send(ev.plain_result("上传成功，感谢投稿！"))
+                    await ev.send(ev.plain_result("投稿已保存，等待本地管理员审核。通过后还需煌秋平台审核。"))
                 else:
                     await ev.send(ev.plain_result("数据保存异常，请联系管理员"))
                 controller.stop()
-
-            # questions = [
-            #     {
-            #         "key": "type",  # 本步通过后写入 fox_upload_data[key]
-            #         "prompt": "（发给用户的题干，str）",
-            #         "kind": "text",  # 文本类：读 event.message_str 为 raw → validator(raw) → 再 normalize(raw) 得到落库字符串
-            #         "validator": "<callable，入参 str，原始输入是否合法>",
-            #         "normalize": "<callable，入参 str，落库用；本插件 text 步均有>",
-            #         "conditional": null  # Python 中为 None：必问；若填函数 (fox_upload_data)->bool 且返回 false，则整题跳过不问
-            #     },
-            #     {
-            #         "key": "path",
-            #         "prompt": "（发给用户的题干，str）",
-            #         "kind": "image",  # 图片类：从消息链取首张 Comp.Image 转本地 path；validator(path|null)；不写 normalize（null）
-            #         "validator": "<callable，入参 path 或 None（解析失败），是否视为合法>",
-            #         "normalize": null,
-            #         "conditional": null
-            #     }
-            # ]
 
             questions = [
                 {
@@ -379,10 +373,8 @@ class FoxPlugin(Star):
                 },
                 {
                     "key": "path",
-                    "prompt": "请仅发送一张要投稿的图片（不要附带多余文字）：",
+                    "prompt": "请仅发送一张不超过 15 MB 的图片，不要附带文字。",
                     "kind": "image",
-                    "validator": lambda img_path: img_path is not None,
-                    "normalize": None,
                     "conditional": None,
                 },
             ]
@@ -464,6 +456,7 @@ class FoxPlugin(Star):
 
                 value: str | None = None
                 valid = False
+                hint = "请按提示发送纯文本"
                 if q_meta["kind"] == "text":
                     raw_text = user_msg
                     normalize = q_meta.get("normalize")
@@ -479,23 +472,20 @@ class FoxPlugin(Star):
                             else str(value_candidate)
                         )
                 else:
-                    for comp in message_chain:
-                        if isinstance(comp, Comp.Image):
-                            try:
-                                value = await comp.convert_to_file_path()
-                            except Exception as ex:
-                                logger.warning(f"图片解析失败: {ex}")
-                                value = None
-                            break
-                    valid = bool(q_meta["validator"](value))
-                    extraneous_plain = False
-                    for comp in message_chain:
-                        if isinstance(comp, Comp.Plain) and (comp.text or "").strip():
-                            extraneous_plain = True
-                            break
-                    if extraneous_plain and valid:
-                        valid = False
-                        value = None
+                    hint = "请仅发送一张图片（不要附带文字）"
+                    images = [c for c in message_chain if isinstance(c, Comp.Image)]
+                    has_text = any(
+                        isinstance(c, Comp.Plain) and (c.text or "").strip()
+                        for c in message_chain
+                    )
+                    if len(images) == 1 and not has_text:
+                        try:
+                            value = await images[0].convert_to_file_path()
+                            hint = I_U_D_P.image_error(Path(value))
+                            valid = not hint
+                        except Exception as ex:
+                            logger.warning(f"图片解析失败: {ex}")
+                            hint = "图片解析失败，请重新发送"
 
                 if not valid:
                     retry_count[0] += 1
@@ -508,11 +498,6 @@ class FoxPlugin(Star):
                         controller.stop()
                         return
                     left = max_retries - retry_count[0]
-                    hint = (
-                        "请按提示发送纯文本"
-                        if q_meta["kind"] == "text"
-                        else "请仅发送一张图片（不要附带文字）"
-                    )
                     await event.send(
                         event.plain_result(f"{hint}，还剩 {left} 次机会。")
                     )
@@ -528,7 +513,7 @@ class FoxPlugin(Star):
 
             try:
                 yield event.plain_result(questions[0]["prompt"])
-                await upload_waiter(event)
+                await upload_waiter(event, session_filter=SenderSessionFilter())
             except TimeoutError:
                 yield event.plain_result(
                     f"等待时间超过 {sess_timeout} 秒，上传流程已自动结束。"
@@ -547,6 +532,14 @@ class FoxPlugin(Star):
         if not await self._is_audit_group(event):
             yield event.plain_result("当前会话不在审核群配置中，无法使用此指令（可在 group_shenhe 填写群号或 /sid 查到的 UMO）")
             return
+        if self._audit_lock.locked():
+            yield event.plain_result("已有管理员正在审核，请稍后再试。")
+            return
+        async with self._audit_lock:
+            async for result in self._review_pending(event):
+                yield result
+
+    async def _review_pending(self, event: AstrMessageEvent):
         try:
             data_dir: Path | None = plugin_config.DATA_DIR
             if data_dir is None:
@@ -661,7 +654,7 @@ class FoxPlugin(Star):
                     retry_count[0] = 0
                     controller.keep(timeout=sess_timeout, reset_timeout=True)
                     return
-                await ev.send(ev.plain_result("审核完毕，没有更多待审核投稿。"))
+                await ev.send(ev.plain_result("本轮审核结束。提交失败的投稿会保留到下次审核。"))
                 controller.stop()
 
             yield event.plain_result(
@@ -725,39 +718,30 @@ class FoxPlugin(Star):
                 if payload is None:
                     await event.send(event.plain_result(f"{fp.name} 读取异常，已跳过"))
                 else:
-                    # Only persist when the entry's state actually changed:
-                    # 同意 + image_upload success -> code=1, write back
-                    # 同意 + image_upload failed  -> keep code=0, no write
-                    #                                (entry resurfaces next session)
-                    # 拒绝                         -> code=2, write back
-                    should_persist = False
                     if msg == "同意":
                         try:
                             success, display = await huangqiu.submit(payload)
                         except Exception as e:
                             logger.error(f"image_upload 调用异常: {e}")
-                            success, display = False, f"提交时发生异常: {e}"
-                        await event.send(event.plain_result(display or "已处理该投稿"))
+                            success, display = False, "提交时发生异常，请查看日志"
                         if success:
                             payload["code"] = 1
-                            should_persist = True
+                        else:
+                            display = f"提交失败，已保留待审：{display}"
                     else:
-                        await event.send(event.plain_result("已拒绝该投稿"))
+                        display = "已拒绝该投稿"
                         payload["code"] = 2
-                        should_persist = True
 
-                    if should_persist and not write_payload(fp, payload):
-                        await event.send(
-                            event.plain_result(
-                                f"状态保存失败：{fp.name}（请检查磁盘权限）"
-                            )
-                        )
+                    # 先落盘，避免回执发送失败导致下次重复提交。
+                    if payload["code"] != 0 and not write_payload(fp, payload):
+                        display += f"\n本地状态保存失败：{fp.name}，请检查磁盘权限，避免重复提交。"
+                    await event.send(event.plain_result(display))
 
                 current_idx[0] += 1
                 await advance_or_finish(controller, event)
 
             try:
-                await shenhe_waiter(event)
+                await shenhe_waiter(event, session_filter=SenderSessionFilter())
             except TimeoutError:
                 yield event.plain_result(
                     f"等待时间超过 {sess_timeout} 秒，自动结束审核流程。"

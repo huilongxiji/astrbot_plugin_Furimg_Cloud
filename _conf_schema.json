@@ -1,18 +1,18 @@
 {
     "base_url": {
         "description": "煌秋 API 地址",
-        "hint": "煌秋 open_api 根地址，一般不用改",
+        "hint": "保留默认根地址即可。旧版兽云祭图源已停运，升级后请改用煌秋账号。",
         "type": "string",
         "default": "https://qqbot.fur-bot.com"
     },
     "account": {
         "description": "煌秋账号",
-        "hint": "插件使用的煌秋账号，需开发者及以上身份（联系开发者申请），不能用管理员账号",
+        "hint": "在 QQ 向「煌秋」官机发送 /注册，完成邮箱验证后联系开发者（QQ 3119936551）申请开发者身份。不能用煌秋管理员账号。",
         "type": "string"
     },
     "password": {
         "description": "煌秋账号密码",
-        "hint": "上面煌秋账号的密码",
+        "hint": "填写煌秋账号密码，请勿填写 QQ 或邮箱密码。首次登录后插件自动保存令牌，无需手填 Token。",
         "type": "string"
     },
     "auto_login": {
@@ -29,7 +29,7 @@
     },
     "group_shenhe": {
         "description": "审核群号 / UMO",
-        "hint": "登录、令牌和本地审核等管理指令只能在这里填写的会话里使用。每项可填群号，或用 /sid 查到的 UMO（私聊、WebChat 填 UMO）",
+        "hint": "每项填一个群号或 /sid 查到的完整 UMO（推荐私聊或 WebChat）。只有 AstrBot 超管能在这些会话中登录和审核，留空会禁用管理指令。",
         "type": "list",
         "default": []
     }
